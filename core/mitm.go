@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,14 +17,126 @@ import (
 // The MITM CA and rule set live for the process lifetime and survive config
 // reloads, mirroring how the listener itself is recreated around them.
 var (
-	mitmMu      sync.Mutex
-	mitmCA      *mitm.CA
-	mitmRuleSet *mitm.Set
-	mitmEnabled bool
-	mitmInited  bool
+	mitmMu         sync.Mutex
+	mitmCA         *mitm.CA
+	mitmRuleSet    *mitm.Set
+	mitmEnabled    bool
+	mitmInited     bool
+	mitmRawRules   string
+	mitmRawScripts map[string]string
+	mitmPrefs      *mitmPrefsStore
 
 	mitmWatchdogOnce sync.Once
 )
+
+type persistedMitmState struct {
+	Enabled bool              `json:"enabled"`
+	Rules   string            `json:"rules"`
+	Scripts map[string]string `json:"scripts,omitempty"`
+}
+
+func saveMitmStateLocked() {
+	dir := mitmHome()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	payload, err := json.Marshal(persistedMitmState{
+		Enabled: mitmEnabled,
+		Rules:   mitmRawRules,
+		Scripts: mitmRawScripts,
+	})
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(dir, "state.json.tmp")
+	dst := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, dst)
+}
+
+// restoreMitmState reloads the persisted MITM switch, rules and scripts when
+// the core boots without the Flutter UI (e.g. an iOS NetworkExtension restart).
+func restoreMitmState() {
+	data, err := os.ReadFile(filepath.Join(mitmHome(), "state.json"))
+	if err != nil {
+		return
+	}
+	var saved persistedMitmState
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return
+	}
+	if saved.Rules != "" || len(saved.Scripts) > 0 {
+		_ = handleUpdateMitmRules(&UpdateMitmRulesParams{
+			Rules:   saved.Rules,
+			Scripts: saved.Scripts,
+		})
+	}
+	if saved.Enabled {
+		_ = handleSetMitm(&SetMitmParams{Enable: true})
+	}
+}
+
+type mitmPrefsStore struct {
+	mu   sync.Mutex
+	path string
+	data map[string]string
+}
+
+func getMitmPrefsStore() *mitmPrefsStore {
+	path := filepath.Join(mitmHome(), "prefs.json")
+	if mitmPrefs != nil && mitmPrefs.path == path {
+		return mitmPrefs
+	}
+	store := &mitmPrefsStore{
+		path: path,
+		data: map[string]string{},
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(raw, &store.data)
+	}
+	mitmPrefs = store
+	return store
+}
+
+func (s *mitmPrefsStore) Read(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.data[key]
+	return v, ok
+}
+
+func (s *mitmPrefsStore) Write(key, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[key] = value
+	s.flushLocked()
+}
+
+func (s *mitmPrefsStore) Delete(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, key)
+	s.flushLocked()
+}
+
+func (s *mitmPrefsStore) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.data)
+	s.flushLocked()
+}
+
+func (s *mitmPrefsStore) flushLocked() {
+	_ = os.MkdirAll(filepath.Dir(s.path), 0o700)
+	if payload, err := json.Marshal(s.data); err == nil {
+		tmp := s.path + ".tmp"
+		if os.WriteFile(tmp, payload, 0o600) == nil {
+			_ = os.Rename(tmp, s.path)
+		}
+	}
+}
 
 // How often the footprint is reported while rewriting is on.
 //
@@ -156,6 +269,7 @@ func handleSetMitm(params *SetMitmParams) error {
 		mitmRuleSet = mitm.NewSet()
 	}
 	mitm.Enable(params.Enable, ca, mitmRuleSet)
+	saveMitmStateLocked()
 	log.Infoln("[MITM] interception %s", map[bool]string{true: "enabled", false: "disabled"}[params.Enable])
 	if params.Enable {
 		startMitmWatchdog()
@@ -234,7 +348,9 @@ func handleUpdateMitmRules(params *UpdateMitmRulesParams) error {
 	var engine *mitm.ScriptEngine
 	var loader mitm.ScriptLoader
 	if len(params.Scripts) > 0 {
-		engine = &mitm.ScriptEngine{}
+		engine = &mitm.ScriptEngine{
+			PersistentStore: getMitmPrefsStore(),
+		}
 		loader = func(ref string) string {
 			return params.Scripts[ref]
 		}
@@ -242,6 +358,8 @@ func handleUpdateMitmRules(params *UpdateMitmRulesParams) error {
 	mitm.SetScriptEngine(engine, loader)
 
 	mitmRuleSet = set
+	mitmRawRules = params.Rules
+	mitmRawScripts = params.Scripts
 	mitmInited = true
 	if mitmCA == nil && mitmEnabled {
 		if ca, err := loadMitmCA(); err == nil {
@@ -249,6 +367,7 @@ func handleUpdateMitmRules(params *UpdateMitmRulesParams) error {
 		}
 	}
 	mitm.Enable(mitmEnabled, mitmCA, set)
+	saveMitmStateLocked()
 	log.Infoln(
 		"[MITM] installed %d rewrite rules (%d scripts, %d intercepted hosts)",
 		len(parsed.Rules), len(params.Scripts), len(parsed.Hostnames),

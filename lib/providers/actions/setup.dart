@@ -899,6 +899,7 @@ class SetupAction extends _$SetupAction {
       _appliedInputs = inputs;
       globalState.lastConfigCounts = realProfile.counts;
       await preloadInvoke?.call();
+      await _syncMitm();
       return _SetupTaskResult.completed;
     }
     // Go answers a config it rejects by running its built-in default, which

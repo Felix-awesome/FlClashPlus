@@ -1,16 +1,21 @@
 package core
 
 import (
+	"context"
+	"net"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/component/dialer"
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/mitm"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/listener/inner"
+	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
@@ -29,6 +34,19 @@ func init() {
 	// An intercepted request is answered outside the tunnel, so the request log
 	// only learns about it from the interceptor itself.
 	mitm.SetHitObserver(recordMitmHit)
+	// Route re-originated MITM requests through mihomo's tunnel so proxied
+	// domains obey Clash routing rules instead of dialing DIRECT.
+	mitm.SetUpstreamDialer(func(network, addr string) (net.Conn, error) {
+		if network == "tcp" || network == "tcp4" || network == "tcp6" {
+			if t := inner.GetTunnel(); t != nil {
+				return inner.HandleTcp(t, addr, "")
+			}
+			return inner.HandleTcp(tunnel.Tunnel, addr, "")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return dialer.DialContext(ctx, network, addr)
+	})
 	dns.DefaultQueryNotify = func(record dns.QueryRecord) {
 		if hasEventListener() {
 			sendMessage(DnsMessage, newDnsQuery(record))

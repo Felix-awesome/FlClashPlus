@@ -36,6 +36,7 @@ func handleInitClash(params *InitParams) bool {
 	bootLogMemory("initClash")
 	initOwnership(params.HomeDir)
 	clearSpilledResponses()
+	restoreMitmState()
 	isInit.Store(true)
 	return true
 }
@@ -86,7 +87,7 @@ func updateListeners(cfg *config.Config) {
 	listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
 	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
 	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
-	if !features.Android {
+	if !features.Android && runtime.GOOS != "ios" {
 		listener.ReCreateTun(general.Tun, tunnel.Tunnel)
 	}
 }

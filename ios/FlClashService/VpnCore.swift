@@ -694,8 +694,8 @@ final class TunnelTrafficMonitor {
 /// reading a torn record.
 final class CoreEventSink: NSObject, MobileResultHandlerProtocol, @unchecked Sendable {
     /// Above this the file is trimmed back to [keepBytes].
-    private static let maxBytes = 4 * 1024 * 1024
-    private static let keepBytes = 1024 * 1024
+    private static let maxBytes: UInt64 = 512 * 1024
+    private static let keepBytes: UInt64 = 128 * 1024
 
     private let url: URL
     private let queue = DispatchQueue(label: "com.follow.clash.core.events")
@@ -748,16 +748,25 @@ final class CoreEventSink: NSObject, MobileResultHandlerProtocol, @unchecked Sen
         }
     }
 
-    /// Drops the oldest records, keeping the newest whole lines.
+    /// Drops the oldest records, keeping the newest whole lines without
+    /// loading the entire file into memory.
     private func trim() {
-        guard let contents = try? Data(contentsOf: url) else { return }
-        let tail = contents.suffix(Self.keepBytes)
-        guard let newline = tail.firstIndex(of: 0x0A) else { return }
-        let kept = tail[tail.index(after: newline)...]
         try? handle?.close()
         handle = nil
+        guard let reader = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? reader.close() }
+        let size = (try? reader.seekToEnd()) ?? 0
+        let offset = size > Self.keepBytes ? size - Self.keepBytes : 0
+        try? reader.seek(toOffset: offset)
+        guard let tail = try? reader.readToEnd() else { return }
+        let kept: Data
+        if offset > 0, let newline = tail.firstIndex(of: 0x0A) {
+            kept = Data(tail[tail.index(after: newline)...])
+        } else {
+            kept = tail
+        }
         do {
-            try Data(kept).write(to: url)
+            try kept.write(to: url, options: .atomic)
             handle = try FileHandle(forWritingTo: url)
         } catch {
             handle = nil
